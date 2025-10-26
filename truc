@@ -1,0 +1,97 @@
+import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
+import Stripe from 'https://esm.sh/stripe@18.5.0';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.2';
+const stripe = new Stripe(Deno.env.get('STRIPE_SECRET_KEY') || '', {
+  apiVersion: '2025-08-27.basil'
+});
+serve(async (req)=>{
+  const signature = req.headers.get('stripe-signature');
+  const webhookSecret = Deno.env.get('STRIPE_WEBHOOK_SECRET');
+  if (!signature || !webhookSecret) {
+    return new Response('Missing signature or webhook secret', {
+      status: 400
+    });
+  }
+  try {
+    const body = await req.text();
+    const event = stripe.webhooks.constructEvent(body, signature, webhookSecret);
+    if (event.type === 'checkout.session.completed') {
+      const session = event.data.object;
+      const supabaseAdmin = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false
+        }
+      });
+      // Parse metadata
+      const orderData = JSON.parse(session.metadata?.orderData || '{}');
+      const items = JSON.parse(session.metadata?.items || '[]');
+      // Generate order number
+      const orderNumber = `OC-${Date.now()}`;
+      // Create order
+      const { data: order, error: orderError } = await supabaseAdmin.from('orders').insert({
+        user_id: orderData.user_id || null,
+        order_number: orderNumber,
+        status: 'processing',
+        subtotal: orderData.subtotal,
+        tax_amount: orderData.tax_amount || 0,
+        shipping_amount: orderData.shipping_amount,
+        total_amount: orderData.total_amount,
+        currency: orderData.currency,
+        customer_email: orderData.customer_info.email,
+        customer_phone: orderData.customer_info.phone,
+        shipping_method: orderData.shipping_method,
+        shipping_first_name: orderData.shipping_address.firstName,
+        shipping_last_name: orderData.shipping_address.lastName,
+        shipping_address_line1: orderData.shipping_address.addressLine1,
+        shipping_address_line2: orderData.shipping_address.addressLine2,
+        shipping_city: orderData.shipping_address.city,
+        shipping_postal_code: orderData.shipping_address.postalCode,
+        shipping_country: orderData.shipping_address.country,
+        billing_first_name: orderData.billing_address?.firstName || orderData.shipping_address.firstName,
+        billing_last_name: orderData.billing_address?.lastName || orderData.shipping_address.lastName,
+        billing_address_line1: orderData.billing_address?.addressLine1 || orderData.shipping_address.addressLine1,
+        billing_address_line2: orderData.billing_address?.addressLine2 || orderData.shipping_address.addressLine2,
+        billing_city: orderData.billing_address?.city || orderData.shipping_address.city,
+        billing_postal_code: orderData.billing_address?.postalCode || orderData.shipping_address.postalCode,
+        billing_country: orderData.billing_address?.country || orderData.shipping_address.country,
+        payment_method: 'stripe',
+        payment_status: 'paid'
+      }).select().single();
+      if (orderError) throw orderError;
+      // Create order items
+      const orderItems = items.map((item)=>({
+          order_id: order.id,
+          product_id: item.product_id,
+          product_name: item.product_name,
+          product_sku: item.product_sku,
+          quantity: item.quantity,
+          unit_price: item.unit_price,
+          total_price: item.total_price,
+          product_options: item.product_options
+        }));
+      const { error: itemsError } = await supabaseAdmin.from('order_items').insert(orderItems);
+      if (itemsError) throw itemsError;
+      // Send confirmation email
+      await supabaseAdmin.functions.invoke('send-order-confirmation', {
+        body: {
+          orderId: order.id,
+          customerEmail: orderData.customer_info.email
+        }
+      });
+      console.log('Order created successfully:', order.order_number);
+    }
+    return new Response(JSON.stringify({
+      received: true
+    }), {
+      status: 200
+    });
+  } catch (error) {
+    console.error('Webhook error:', error);
+    return new Response(JSON.stringify({
+      error: error.message
+    }), {
+      status: 400
+    });
+  }
+});
